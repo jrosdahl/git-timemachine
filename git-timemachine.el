@@ -284,40 +284,44 @@ When passed a GIT-BRANCH, lists revisions from that branch."
       (propertize sha-or-subject 'face 'git-timemachine-minibuffer-detail-face) date-full date-relative)))
 
 (defun git-timemachine--find-new-current-line (curr-revision new-revision current-line)
-  "Return the new current line after a revision jump.
+  "Map CURRENT-LINE from CURR-REVISION to NEW-REVISION.
 
-Given CURR-REVISION and NEW-REVISION determine if we need to
-updated CURRENT-LINE."
-  (let* ((revisions (reverse (git-timemachine--revisions)))
-          (current-commit (car curr-revision))
-          (curr-rev-number (+ (or (cl-position curr-revision revisions) 0) 1))
-          (new-commit (car new-revision))
-          (new-rev-number (+ (or (cl-position new-revision revisions) 0) 1))
-          (new-line nil)
-          (file git-timemachine-file)
-          (reverse (< curr-rev-number new-rev-number)))
-    ;; If no commit change, do nothing
-    (if (= curr-rev-number new-rev-number)
+Use the diff between the two file versions to account for insertions
+and deletions.  Within a changed hunk, use the corresponding line
+in the new hunk or the nearest line if it has fewer lines."
+  (if (equal curr-revision new-revision)
       current-line
-      ;; Get new current line number using `git-blame`
+    (let ((default-directory git-timemachine-directory)
+          (old-file (concat (car curr-revision) ":" (nth 1 curr-revision)))
+          (new-file (concat (car new-revision) ":" (nth 1 new-revision))))
       (with-temp-buffer
-        (if reverse
-          (git-timemachine--process-file "blame" "--reverse" "-n" (format "-L %s,%s" current-line current-line) file (format "%s..%s" current-commit new-commit))
-          (git-timemachine--process-file "blame" "-n" (format "-L %s,%s" current-line current-line) file (format "%s..%s" new-commit current-commit)))
-        (goto-char (point-min))
-        ;; If end-of-buffer problem
-        (when (search-forward-regexp "^fatal: file .+ has only .+ lines" nil t)
-          (setq current-line (- current-line 1))
-          (erase-buffer)
-          (if reverse
-            (git-timemachine--process-file "blame" "--reverse" "-n" (format "-L %s,%s" current-line current-line) file (format "%s..%s" current-commit new-commit))
-            (git-timemachine--process-file "blame" "-n" (format "-L %s,%s" current-line current-line) file (format "%s..%s" new-commit current-commit))))
-        (goto-char (point-min))
-        (search-forward-regexp "^[^ ]+ \\([^ ]+\\)")
-        (setq new-line (string-to-number (match-string 1)))
-        ;; In case git blame doesn't give what we expect
-        (when (= new-line 0) (setq new-line current-line))
-        new-line))))
+        (if (not (zerop (git-timemachine--process-file
+                         "diff" "--no-color" "--no-ext-diff" "--no-textconv"
+                         "--text" "--unified=0" "--inter-hunk-context=0"
+                         old-file new-file)))
+            current-line
+          (goto-char (point-min))
+          (let ((offset 0))
+            (catch 'mapped-line
+              (while (re-search-forward
+                      "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? [+]\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
+                      nil t)
+                (let* ((old-start (string-to-number (match-string 1)))
+                       (old-count (string-to-number (or (match-string 2) "1")))
+                       (new-start (string-to-number (match-string 3)))
+                       (new-count (string-to-number (or (match-string 4) "1"))))
+                  ;; An empty hunk starts after the line in its header.
+                  (when (zerop old-count) (setq old-start (1+ old-start)))
+                  (when (zerop new-count) (setq new-start (1+ new-start)))
+                  (when (< current-line old-start)
+                    (throw 'mapped-line (+ current-line offset)))
+                  (when (< current-line (+ old-start old-count))
+                    (throw 'mapped-line
+                           (+ new-start (min (- current-line old-start)
+                                             (max 0 (1- new-count))))))
+                  (setq offset (- (+ new-start new-count)
+                                  (+ old-start old-count)))))
+              (+ current-line offset))))))))
 
 (defun git-timemachine--get-cursor-position ()
  "Return the cursor visual line number with respect to the current window first line."
@@ -459,7 +463,8 @@ Call with the value of 'buffer-file-name."
     git-timemachine-file (file-relative-name file-name git-directory)
     git-timemachine-revision nil)
    (funcall get-revision-fn)
-   (setq new-line (git-timemachine--find-new-current-line git-timemachine-revision (list "HEAD" "" 0 "" "" "" "") cur-line)) ;; Allow to stay on the same line
+   (setq new-line (git-timemachine--find-new-current-line
+                   (list "HEAD" git-timemachine-file) git-timemachine-revision cur-line))
    (goto-char (point-min))
    (forward-line (- new-line 1))
    (git-timemachine--set-cursor-position cursor-position)
